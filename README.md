@@ -14,7 +14,7 @@ import "github.com/ryokwkm/llm-ledger/llm"
 
 | 部品 | 役割 |
 |---|---|
-| `GuardedClient` | 呼ぶ前に機能の設定・緊急停止・当日の回数を見て、超えていれば LLM を呼ばずに断る。成功も失敗も断った呼び出しも `llm_logs` に残す |
+| `GuardedClient` | 呼ぶ前に機能の設定・緊急停止・当日の回数を見て、超えていれば LLM を呼ばずに断る。成功も失敗も断った呼び出しも `llm_logs` に残す（呼び出し元の ctx が切れていても残す） |
 | `GuardedClient.Available` | LLM を呼ばず、ログも書かずに「いま呼べるか」だけを返す。ブラウザを開くなど重い準備の前に、断られるかを知るために使う |
 | `LogHandle` | 応答を使った側の検証結果（JSON が読めた・読めなかった）を、そのログ行へ書き戻す |
 | `FallbackGeminiClient` | 試す順に並べたモデル（chain）を上から試し、無料枠の超過・提供終了・無応答なら次のモデルへ落ちる。1 日の上限（RPD）を使い切ったモデルは送る前に飛ばす。分あたりの上限（RPM）は API キーとモデルの組ごとに間隔を空ける |
@@ -66,6 +66,18 @@ handle.MarkAsValid(ctx)
 - `daily_limit`: 当日（アプリのタイムゾーンの 0 時起点）の成功と失敗の合計がこの値に達したら断ります。`-1` は無制限、`0` は 1 回も呼びません
 - `is_active`: `0` にするとその機能だけ止まります（緊急停止）
 - `max_tokens`: `ChatRequest.MaxTokens` を 0 にしたときに使われます
+
+断ったときのエラーは理由ごとの番兵を包むので、`errors.Is` で見分けます。
+
+| 番兵 | 断った理由 | `llm_logs.status` |
+|---|---|---|
+| `ErrDailyLimitExceeded` | 当日の回数が `daily_limit` に達した（`IsDailyLimitExceeded`・`SuppressIfLimitExceeded` が見るのはこれだけ） | `limited` |
+| `ErrFeatureDisabled` | `is_active` が `0`（緊急停止） | `disabled` |
+| `ErrConfigMissing` | `llm_function_configs` にその機能の行が無い | `config_missing` |
+
+設定を読めなかった・回数を数えられなかった（DB の失敗・呼び出し元の ctx の期限切れ）のは断ったのではないので、どの番兵も包まず、`llm_logs` にも残しません。
+
+`llm_logs` への保存は、呼び出し元の ctx の取り消しから切り離し、5 秒の期限で行います。要求の打ち切りや呼び出し元の時間の上限で切れた呼び出しも記録に残るので、呼び出し元は ctx をそのまま渡してかまいません。
 
 ## group_id（集計用の 1 列）
 
@@ -120,6 +132,7 @@ res, err := repo.Purge(ctx, llm.PurgeRule{
 |---|---|
 | v0.2.0 | `group_id` を使うなら `migrations/v0.2.0.sql`（`llm_logs` に `group_id` を足す）。使わないなら何も流さなくてよい。`GroupID` が空の呼び出しは `group_id` を INSERT に含めないので、列の無い DB でもそのまま動く |
 | v0.3.0 | `Purge` を使うなら `migrations/v0.3.0.sql`（`llm_logs` に `created_at` の index を足す）。流さなくても動くが、期間だけで古いログを探す検索が全件を読む。`PurgeOldContent` は `before` がゼロ値だとエラーを返すようになった |
+| v0.4.0 | 何も流さなくてよい。断ったときのエラーが理由ごとの番兵を包むようになり、エラーの文言が変わった（`feature X is currently disabled in config` → `feature is currently disabled in config: X`・設定なしは `llm config is missing for X: record not found`）。設定を読めなかったときは `config_missing` の行を残さなくなった。`llm_logs` の保存は呼び出し元の ctx の取り消しから切り離した。`Repository` を自作しているなら、`GetConfig` は行が無いとき `gorm.ErrRecordNotFound` を返す |
 
 ## 気をつけること
 

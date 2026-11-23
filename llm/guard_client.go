@@ -5,9 +5,21 @@ import (
 	"errors"
 	"fmt"
 	"time"
+
+	"gorm.io/gorm"
 )
 
-var ErrDailyLimitExceeded = errors.New("daily limit exceeded")
+// 呼ばずに断った理由。呼び出し元は errors.Is で見分ける。
+// 理由ごとに分けておき、日次上限の番兵に緊急停止や設定なしを混ぜない（SuppressIfLimitExceeded が待てば直る上限と取り違えて握りつぶすため）
+var (
+	ErrDailyLimitExceeded = errors.New("daily limit exceeded")                    // 当日の呼び出しが llm_function_configs.daily_limit に達した
+	ErrFeatureDisabled    = errors.New("feature is currently disabled in config") // llm_function_configs.is_active が 0（緊急停止中）
+	ErrConfigMissing      = errors.New("llm config is missing")                   // llm_function_configs にその機能の行が無い
+)
+
+// saveLogTimeout は llm_logs へ 1 行を保存するのを待つ上限。
+// 保存は呼び出し元の ctx の取り消しから切り離すので、DB が詰まったときに呼び出し元を止め続けないよう、ここで期限を付け直す
+const saveLogTimeout = 5 * time.Second
 
 // Logger はこのパッケージがログを出すのに使う最小のインターフェース。
 type Logger interface {
@@ -74,7 +86,11 @@ func (c *GuardedClient) CreateChatCompletionWithLog(ctx context.Context, req *Ch
 			AppStatus:     AppStatusUnknown,
 			CreatedAt:     time.Now(),
 		}
-		id, err := c.repo.SaveLog(ctx, log)
+		// 呼び出し元の ctx が切れていても（要求の打ち切り・時間の上限・停止の合図）、払った呼び出しと断った呼び出しは記録に残す。
+		// 残さないと日次上限の数えから漏れ、費用を追えない呼び出しになる。取り消しだけを外し、期限は saveLogTimeout で付け直す
+		saveCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), saveLogTimeout)
+		defer cancel()
+		id, err := c.repo.SaveLog(saveCtx, log)
 		if err != nil {
 			// 応答は使えるので呼び出しは失敗にしない。ID が 0 のままだと後の MarkAsInvalid/MarkAsValid が何もしないので、ここで気づけるようにする。
 			c.logger.Error("LLM ログを保存できませんでした（このログへの検証結果も記録されません）",
@@ -106,7 +122,7 @@ func (c *GuardedClient) CreateChatCompletionWithLog(ctx context.Context, req *Ch
 }
 
 // Available は今この機能を呼べるかを、LLM を呼ばず llm_logs にも書かずに返す。
-// 今日の上限に達しているか緊急停止中なら false。設定が無い・回数を数えられないときはエラーを返す。
+// 今日の上限に達しているか緊急停止中なら false。設定が無い・設定を読めない・回数を数えられないときはエラーを返す（設定が無いときのエラーは ErrConfigMissing を包む）。
 // 呼ぶ前にブラウザを開くなどの重い準備がある呼び出し元が、準備の前に断られると分かるようにするため。
 func (c *GuardedClient) Available(ctx context.Context) (bool, error) {
 	_, refusal, err := c.checkQuota(ctx)
@@ -117,15 +133,20 @@ func (c *GuardedClient) Available(ctx context.Context) (bool, error) {
 }
 
 // checkQuota は呼び出し前の判定。呼べるなら設定を返し、呼べないならエラーと llm_logs に残すステータスを返す。
-// 回数を数えられなかったときは断ったのではないので、ステータスは LogStatusUnknown（行を残さない）。
+// 断ったときのエラーは理由ごとの番兵（ErrConfigMissing・ErrFeatureDisabled・ErrDailyLimitExceeded）を包む。
+// 設定を読めなかった・回数を数えられなかったときは断ったのではないので、番兵を包まず、ステータスは LogStatusUnknown（行を残さない）。
+// 呼び出し元の ctx の期限切れや DB の一時的な失敗を「設定なし」と記録しないため。
 func (c *GuardedClient) checkQuota(ctx context.Context) (*LLMFunctionConfig, LogStatus, error) {
 	config, err := c.repo.GetConfig(ctx, c.feature)
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return nil, LogStatusConfigMissing, fmt.Errorf("%w for %s: %w", ErrConfigMissing, c.feature, err)
+	}
 	if err != nil {
-		return nil, LogStatusConfigMissing, fmt.Errorf("failed to get llm config for %s: %w", c.feature, err)
+		return nil, LogStatusUnknown, fmt.Errorf("failed to get llm config for %s: %w", c.feature, err)
 	}
 
 	if !config.IsEnabled() {
-		return nil, LogStatusDisabled, fmt.Errorf("feature %s is currently disabled in config", c.feature)
+		return nil, LogStatusDisabled, fmt.Errorf("%w: %s", ErrFeatureDisabled, c.feature)
 	}
 
 	count, err := c.repo.GetDailyUsageCount(ctx, c.feature)

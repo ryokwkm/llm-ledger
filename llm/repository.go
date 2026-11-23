@@ -8,6 +8,7 @@ import (
 )
 
 type Repository interface {
+	// GetConfig は機能の設定を返す。行が無ければ gorm.ErrRecordNotFound を（包んでもよい）返す。GuardedClient はこれで「設定なし」と DB の失敗を見分ける
 	GetConfig(ctx context.Context, feature string) (*LLMFunctionConfig, error)
 	GetDailyUsageCount(ctx context.Context, feature string) (int, error)
 	SaveLog(ctx context.Context, log *LLMLog) (int64, error)
