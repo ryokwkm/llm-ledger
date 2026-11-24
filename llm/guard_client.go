@@ -113,7 +113,13 @@ func (c *GuardedClient) CreateChatCompletionWithLog(ctx context.Context, req *Ch
 
 	result, err := c.inner.CreateChatCompletionWithTokens(ctx, req)
 	if err != nil {
-		saveLog(LogStatusFailed, 0, 0, fmt.Sprintf("Error: %v", err), "")
+		status := LogStatusFailed
+		if errors.Is(err, ErrDailyQuotaExhausted) {
+			// 1 回も送っていないので、機能の日次上限（成功と失敗を数える）に数えない。
+			// 失敗で残すと、送れない試し直しだけで上限を使い切り、モデルの枠が戻っても呼べなくなる。
+			status = LogStatusLimited
+		}
+		saveLog(status, 0, 0, fmt.Sprintf("Error: %v", err), "")
 		return "", NewNoopLogHandle(), err
 	}
 

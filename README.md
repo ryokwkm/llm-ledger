@@ -63,7 +63,7 @@ handle.MarkAsValid(ctx)
 
 機能ごとに `llm_function_configs` へ 1 行入れてから呼びます。行が無い機能は呼ばずに断ります（`config_missing`）。
 
-- `daily_limit`: 当日（アプリのタイムゾーンの 0 時起点）の成功と失敗の合計がこの値に達したら断ります。`-1` は無制限、`0` は 1 回も呼びません
+- `daily_limit`: 当日（アプリのタイムゾーンの 0 時起点）の成功と失敗の合計がこの値に達したら断ります。`-1` は無制限、`0` は 1 回も呼びません。Gemini の chain 上の全モデルが日次枠切れで 1 回も送らなかった呼び出し（`ErrDailyQuotaExhausted`）は `limited` で残し、この合計に数えません（エラーはそのまま返します）
 - `is_active`: `0` にするとその機能だけ止まります（緊急停止）
 - `max_tokens`: `ChatRequest.MaxTokens` を 0 にしたときに使われます
 

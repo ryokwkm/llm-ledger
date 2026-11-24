@@ -3,6 +3,7 @@ package llm
 import (
 	"context"
 	"errors"
+	"fmt"
 	"testing"
 	"time"
 
@@ -155,6 +156,19 @@ func TestGuardedClient_CreateChatCompletion(t *testing.T) {
 			mockClientErr: errors.New("API Error"),
 			expectErr:     true,
 			expectLog:     LogStatusFailed,
+		},
+		{
+			// 1 回も送っていないので機能の日次上限（成功・失敗を数える）に数えない。エラーは返すので呼び出し元の通知は変わらない
+			name: "異常系: chain 上の全モデルが日次枠切れで送らなかった",
+			config: &LLMFunctionConfig{
+				FuncFeature: feature,
+				DailyLimit:  10,
+				IsActive:    true,
+			},
+			count:         5,
+			mockClientErr: fmt.Errorf("start=gemini-3-flash-preview: %w", ErrDailyQuotaExhausted),
+			expectErr:     true,
+			expectLog:     LogStatusLimited,
 		},
 		{
 			name:      "異常系: 設定なし",
